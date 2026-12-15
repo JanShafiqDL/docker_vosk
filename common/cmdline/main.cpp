@@ -264,6 +264,10 @@ int main(int argc, char **argv)
 		//	std::this_thread::sleep_for(std::chrono::seconds(1));
 		//}
 	}
+
+	// append one buffer of silence to make sure audio that reaches until the end of file is still recognized properly
+	std::memset(buffer, 0, sizeof(buffer));
+	int dummy = v.acceptWaveform((const char *) buffer, sizeof(buffer), true);
 	
 	while (v.getRecognizerBusy(false) == true)
 	{
