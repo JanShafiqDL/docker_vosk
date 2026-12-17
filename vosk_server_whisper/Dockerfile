@@ -55,15 +55,17 @@ RUN apt install -y libboost-all-dev libhunspell-dev  libicu-dev libresample1-dev
 
 # get VOSK API (for header file)
 RUN git clone https://github.com/ZalozbaDev/vosk-api.git vosk-api
-RUN cd vosk-api && git checkout 7ac989311dd23d4d9e3e12de170f076eb5b77be6
+RUN cd vosk-api && git checkout v2.4.0_webcaptioner
 
 # get VOSK server implementation
 RUN touch f
 RUN git clone https://github.com/ZalozbaDev/vosk-server.git vosk-server
-RUN cd vosk-server && git checkout aeb031987fb948941933936ffc802bf9c00ac461
+RUN cd vosk-server && git checkout v2.4.1_webcaptioner
 
 # get ONNX runtime (for Silero)
-RUN wget https://github.com/microsoft/onnxruntime/releases/download/v1.12.1/onnxruntime-linux-x64-1.12.1.tgz
+# RUN wget https://github.com/microsoft/onnxruntime/releases/download/v1.12.1/onnxruntime-linux-x64-1.12.1.tgz
+# use our own copy if the github repo is down
+COPY onnxruntime_mirror/onnxruntime-linux-x64-1.12.1.tgz .
 RUN tar xvfz onnxruntime-linux-x64-1.12.1.tgz
 
 RUN cp    vosk-api/src/vosk_api.h                                                            /
@@ -83,7 +85,7 @@ RUN cd whisper.cpp && git checkout v1.8.6
 # Ref: https://stackoverflow.com/a/53464012
 ENV CUDA_MAIN_VERSION=13.1
 ENV LD_LIBRARY_PATH=/usr/local/cuda-${CUDA_MAIN_VERSION}/compat:$LD_LIBRARY_PATH
-RUN cd whisper.cpp/ && cmake -B build -DGGML_CUDA=1 -DCMAKE_CUDA_ARCHITECTURES=89 && cmake --build build -j --config Release
+RUN cd whisper.cpp/ && cmake -B build -DGGML_CUDA=1 -DCMAKE_CUDA_ARCHITECTURES=89 && cmake --build build -j4 --config Release
 
 COPY common/*.cpp  common/*.h /
 COPY vosk_server_whisper/*.cpp vosk_server_whisper/*.h /
@@ -105,7 +107,7 @@ RUN g++ -std=c++17 -O3 -o vosk_whisper_server \
 asr_server.cpp vosk_commands.cpp vosk_api_wrapper.cpp VoskRecognizer.cpp VADWrapperWebRTC.cpp VADWrapperSilero.cpp SileroVadIterator.cpp  AudioLogger.cpp \
 RecognizerBase.cpp HunspellPostProc.cpp CustomPostProc.cpp RepetitionRemover.cpp \
 ResamplerLibResample_48_16.cpp ResamplerLibResample_8_16.cpp ResamplerWebRTC_48_16.cpp ResamplerWebRTC_8_16.cpp \
-WhisperImpl.cpp WhisperPool.cpp PartialResultOracle.cpp \
+WhisperImpl.cpp WhisperPool.cpp PartialResultOracle.cpp UsageLogger.cpp \
 webrtc-audio-processing/build/webrtc/common_audio/libcommon_audio.a \
 -lpthread -lhunspell  -licuio -licuuc -lonnxruntime -lresample -lwhisper -lggml -lggml-cpu -lggml-base -L/ -L/onnxruntime-linux-x64-1.12.1/lib/ 
 

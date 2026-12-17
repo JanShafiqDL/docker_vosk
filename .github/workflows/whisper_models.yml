@@ -1,4 +1,4 @@
-name: ci-models
+name: ci-whisper-models
 on:
   workflow_dispatch:
   pull_request:
@@ -20,14 +20,16 @@ jobs:
       packages: write
     strategy:
       matrix:
-        profile: ["hsb", "dsb", "hsb-v1"]
+        profile: ["hsb", "dsb", "dsb2612", "dect"]
         include:
           - profile: hsb
-            model: "Korla/whisper-large-v3-turbo-hsb-0"
-          - profile: hsb-v1
-            model: "Korla/whisper_large_v3_turbo_hsb-v1"
+            model: "Korla/whisper-large-v3-turbo-hsb-v1"
           - profile: dsb
             model: "Korla/whisper-large-v3-turbo-dsb"
+          - profile: dsb2612
+            model: "Korla/whisper-large-turbo-v3-dsb-v1"
+          - profile: dect
+            model: "Systran/faster-whisper-large-v2"
     env:
       DOCKER_IMAGE_NAME: ${{ github.repository }}
       PUSH: ${{ toJSON(github.event_name != 'pull_request') }}
@@ -73,7 +75,7 @@ jobs:
         run: |
           mkdir cache
           mkdir whisper_models
-          docker run -e MODEL=${{matrix.model}} --mount type=bind,source=./cache,target=/cache/ --mount type=bind,source=./whisper_models,target=/output/ ghcr.io/zalozbadev/mudrowak:main /convert.sh
+          docker run -e MODEL=${{matrix.model}} --mount type=bind,source=./cache,target=/cache/ --mount type=bind,source=./whisper_models,target=/output/ ghcr.io/zalozbadev/mudrowak-whisper:main /convert.sh
       - name: Package model
         run: |
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"

@@ -23,6 +23,7 @@ RecognizerBase(modelId, sample_rate, configPath, aggressiveness, m_processingSam
 	bool        env_whisper_force_cpu      = false;
 	std::string env_vosk_model_language    = "auto";
 	bool        env_whisper_translate_mode = false; 
+	int         env_whisper_max_instances  = 1; 
 
     // optional environment var
     // - --language            ("en", "czech", ...)
@@ -85,20 +86,25 @@ RecognizerBase(modelId, sample_rate, configPath, aggressiveness, m_processingSam
     }
     std::cout << "ENV setting whisper use GPU to  " << env_whisper_force_cpu << "." << std::endl;
 
+    // optional environment var
+    // specify number of maximum parallel whisper instances
+    if (const char *env_p = std::getenv("VOSK_WHISPER_MAX_NR_INSTANCES"))
+    {
+    	env_whisper_max_instances = std::atoi(env_p);
+    }
+    std::cout << "ENV setting whisper max nr instances to " << env_whisper_max_instances << "." << std::endl;
+    
 	// init whisper impl with all the collected options
 	WhisperPool::setWhisperParams(m_configPath, env_vosk_model_language, env_whisper_max_context, 
 		env_whisper_no_timestamps, env_whisper_no_fallback, env_whisper_force_cpu, env_whisper_translate_mode);
-	WhisperPool::allocate(1);
+	WhisperPool::allocate(env_whisper_max_instances);
 	
 	// temporalily allocate the instance for the announcement string
 	std::unique_ptr<WhisperImpl> whisperInst = WhisperPool::getInstance();
 	
-	// announce the details of the impl
-	std::unique_ptr<RecognizedUtterance> res = std::make_unique<RecognizedUtterance>(0, 125, 0, 0, 2, 0, vad->getFrameTimeMs(), cpp);
-	std::string voskAnnouncementString = whisperInst->getAnnouncementString();
-	std::unique_ptr<RecognizedWord> wrd = std::make_unique<RecognizedWord>((char*) voskAnnouncementString.c_str(), (char*) voskAnnouncementString.c_str(), 2000ms, 100ms, 1900ms, 1.0f, true);
-	res->addWord(std::move(wrd));
-	utterances.push_back(std::move(res));
+	whisper_version   = whisperInst->getRecognizerVersion();
+	whisper_model     = whisperInst->getCurrentModel();
+	announce_versions = true;
 	
 	WhisperPool::releaseInstance(std::move(whisperInst));
 	
@@ -109,8 +115,18 @@ RecognizerBase(modelId, sample_rate, configPath, aggressiveness, m_processingSam
     
     partOracle = new PartialResultOracle(std::chrono::milliseconds(2000));
     
+    audioQueueLengthSamples = 0;
+    
     threadRunning = true;    
     recoWorkerThread = new std::thread(&VoskRecognizer::workerThreadFunc, this);
+}
+
+//////////////////////////////////////////////
+void VoskRecognizer::changeConfigPath(const char *newPath)
+{
+	std::cout << "VoskRecognizer::changeConfigPath stub!" << std::endl;
+
+	// do not forget to update whisper_model string after successfully applying the change!
 }
 
 //////////////////////////////////////////////
@@ -190,11 +206,16 @@ void VoskRecognizer::workerThreadFunc(void)
 				
 				audioData.insert(audioData.end(), packet->data, packet->data + packet->length);
 				
+				audioQueueLengthSamples -= packet->length;
+				
 				arrivalTime = packet->arrivalTime;
 			}
 
 			audioPacketLock.unlock();
-		
+							
+			// notify in case acceptWaveform() is waiting for us
+			audioPacketNotify.notify_one();
+
 			// std::cout << "RECO_THREAD <-- assembled " << audioData.size() << " samples." << std::endl;
 
 			char *data = &audioData[0];
@@ -223,6 +244,8 @@ void VoskRecognizer::workerThreadFunc(void)
 					
 					// every VAD frame covers a defined amount of audio
 					arrivalTime += std::chrono::milliseconds(vad->getFrameTimeMs());
+					
+					// std::cout << "framectr=" << m_vadFrameCounter << " status=" << status << " ";
 				}
 				
 			}
@@ -563,4 +586,18 @@ void VoskRecognizer::runTokensToWords(void)
 	tokens.clear();
 	
 	tokenMutex.unlock();
+}
+
+//////////////////////////////////////////////
+//
+// { "text" : "whisper_large_turbo.ggml", "recognizer" : "whisper.cpp X.Y.Z", "model" : "whisper_large_turbo.ggml" }
+std::string VoskRecognizer::getVersionStringsResult(void)
+{
+	std::string res = whisper_model + "\", \"recognizer\" : \"";
+	res += whisper_version;
+	res += "\", \"model\" : \"";
+	res += whisper_model;
+	res += "\" }";
+
+	return res;
 }

@@ -25,20 +25,33 @@ WhisperImpl::WhisperImpl(std::string modelPath, std::string vosk_model_language,
 	cparams.dtw_token_timestamps = false;
 	
 	ctx = whisper_init_from_file_with_params(m_modelPath.c_str(), cparams);	
+	
+	m_newModelPending = false;
 }
 
 //////////////////////////////////////////////
+// legacy
 std::string WhisperImpl::getAnnouncementString(void)
 {
-	// older versions required fixed version string
-	// std::string whisperStr = "whisper.cpp 1.7.4";
-	
-	// use whisper version string once available via API
 	std::string whisperStr = "whisper.cpp " + std::string(whisper_version());
 	
 	std::string modelStr = std::regex_replace(m_modelPath, std::regex("(\\/|\\.)"), "-");
 	
 	return whisperStr + " : " + modelStr;
+}
+
+//////////////////////////////////////////////
+std::string WhisperImpl::getRecognizerVersion(void)
+{
+	std::string whisperStr = std::string(whisper_version());
+	return "whisper.cpp " + whisperStr;
+}
+
+//////////////////////////////////////////////
+std::string WhisperImpl::getCurrentModel(void)
+{
+	std::string modelStr = std::regex_replace(m_modelPath, std::regex("(\\/|\\.)"), "-");
+	return modelStr;
 }
 
 // #define MEASURE_WHISPER_TIME
@@ -233,6 +246,17 @@ void WhisperImpl::run(std::vector<float>& pcmf32, std::vector<RecognizedToken>& 
 				// partialResult.push_back(std::move(newResult));
 			}
 		}
+		
+		// handle possible model change
+		if (m_newModelPending == true)
+		{
+			m_modelPath = m_newModelPath;
+			
+			whisper_free(ctx);
+			ctx = whisper_init_from_file_with_params(m_modelPath.c_str(), cparams);
+			
+			m_newModelPending = false;
+		}
 	}
 	else
 	{
@@ -244,6 +268,13 @@ void WhisperImpl::run(std::vector<float>& pcmf32, std::vector<RecognizedToken>& 
 		RecognizedToken newResult(const_cast<char*>(errorText.c_str()), 5000, 200, 4800, 1.0f);
 		tokens.push_back(newResult);
 	}
+}
+
+//////////////////////////////////////////////
+void WhisperImpl::scheduleModelChange(std::string newModelPath)
+{
+	m_newModelPath = newModelPath;
+	m_newModelPending = true;
 }
 
 //////////////////////////////////////////////

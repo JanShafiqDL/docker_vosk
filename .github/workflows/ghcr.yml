@@ -1,4 +1,4 @@
-name: ci
+name: ci-vosk-whisper-docker
 on:
   workflow_dispatch:
   pull_request:
@@ -7,7 +7,6 @@ on:
       - 'unify_recognizers'
     tags:
       - "v*"
-      - "jitsi_multilang"
   schedule:
     - cron: "0 0 * * *"
 

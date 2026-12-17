@@ -13,6 +13,8 @@
 #include <ResamplerLibResample_48_16.h>
 #include <ResamplerLibResample_8_16.h>
 
+#include <UsageLogger.h>
+
 int RecognizerBase::voskRecognizerInstanceId = 1;
 
 //////////////////////////////////////////////////////////////////////////////
@@ -35,6 +37,9 @@ RecognizerBase::RecognizerBase(int modelId, float sample_rate, const char *confi
 	m_audioChunkLength = 48000;
 	m_minNumberAudioPackages = 1;
 	
+	UsageLogger::setLogPath(std::string("logs/"));
+	UsageLogger::logInstanceNew(m_instanceId);
+
 	audioLogger = new AudioLogger(std::string("logs/"), m_instanceId);
     
     if (const char *env_p = std::getenv("VOSK_LOG_AUDIO"))
@@ -153,6 +158,7 @@ RecognizerBase::~RecognizerBase()
 	
 	std::cout << "vosk_recognizer_free, instance=" << m_instanceId << std::endl;
 
+	UsageLogger::logInstanceDelete(m_instanceId);
 	// don't decrease, let every instance get a unique ID
 	// voskRecognizerInstanceId--;
 }
@@ -206,6 +212,21 @@ void RecognizerBase::setChunklen(int length)
 	m_audioChunkLength = length;
 	std::cout << "RecognizerBase::setChunklen=" << m_audioChunkLength << std::endl;
 	recomputeMinNumberAudioPackages();
+}
+
+//////////////////////////////////////////////////////////////////////////////
+void RecognizerBase::setLogAudio(bool enable)
+{
+	std::cout << "RecognizerBase::setLogAudio=" << enable << std::endl;
+	
+	if (enable == true)
+	{
+		audioLogger->activate();	
+	}
+	else
+	{
+		audioLogger->deactivate();	
+	}
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -271,15 +292,25 @@ bool RecognizerBase::getRecognizerBusy(bool audioQueueOnly)
 	
 	if (audioPackets.size() > 0)
 	{
+		std::cout << "Polling for busy, audio queue not empty." << std::endl;
 		busy = true;
 	}
 	audioPacketLock.unlock();
 	
-	//
+	std::cout << "Audio queue sample amount=" << audioQueueLengthSamples << std::endl;
+	
+	// guessed parameter
+	if (vad->getTotalBufferedChunks() > 50)
+	{
+		std::cout << "VAD packets to process: " << vad->getTotalBufferedChunks() << std::endl;
+		
+		busy = true;
+	}
 	
 	tokenMutex.lock();
 	if (tokens.size() > 0)
 	{
+		std::cout << "Polling for busy, unprocessed tokens." << std::endl;
 		busy = true;
 	}
 	tokenMutex.unlock();
@@ -289,6 +320,7 @@ bool RecognizerBase::getRecognizerBusy(bool audioQueueOnly)
 	wordMutex.lock();
 	if (words.size() > 0)
 	{
+		std::cout << "Polling for busy, unprocessed words." << std::endl;
 		busy = true;
 	}
 	wordMutex.unlock();
@@ -298,6 +330,7 @@ bool RecognizerBase::getRecognizerBusy(bool audioQueueOnly)
     utteranceMutex.lock();
 	if (utterances.size() > 0)
 	{
+		std::cout << "Polling for busy, unprocessed utterances." << std::endl;
 		busy = true;
 	}
     utteranceMutex.unlock();
@@ -306,7 +339,7 @@ bool RecognizerBase::getRecognizerBusy(bool audioQueueOnly)
 }
 
 //////////////////////////////////////////////
-int RecognizerBase::acceptWaveform(const char *data, int length)
+int RecognizerBase::acceptWaveform(const char *data, int length, bool block_not_drop)
 {
 	int retVal;
 	bool validSampleConfig = true;
@@ -320,6 +353,39 @@ int RecognizerBase::acceptWaveform(const char *data, int length)
 	if (validSampleConfig == true)
 	{
 	
+		// check if we shall drop audio in case of congestion (live transcription)
+		// or rather block (offline subtitles)
+		UsageLogger::logAudioData(m_instanceId, length, audioQueueLengthSamples);
+
+		// 48000 samples * 30 seconds max --> ca. 3MByte
+		// lower sample rates and/or sizes will keep more audio seconds buffered
+		std::unique_lock<std::mutex> audioPacketLock{audioPacketMutex};
+
+		if (audioQueueLengthSamples > 3000000)
+		{
+			if (block_not_drop == true)
+			{
+				// BLOCK and wait for at least one processed packet
+				std::cout << "Handle audio packet queue length: BLOCK and wait" << std::endl;
+				
+				audioPacketNotify.wait(audioPacketLock);
+			}
+			else
+			{
+				// DROP oldest packet
+
+				std::unique_ptr<AudioPacket> packet = std::move(audioPackets.front());
+				audioPackets.pop_front();
+	
+				audioQueueLengthSamples -= packet->length;
+				
+				UsageLogger::logAudioDrop(m_instanceId, packet->length);
+				std::cout << "Handle audio packet queue length: DROP packet with len=" << packet->length << std::endl;
+			}
+		}
+
+		// we're always processing new data and hope that dropping old data eventually fixes the congestion
+		
 		// create object and copy all data
 		std::unique_ptr packet = std::make_unique<AudioPacket>();
 		packet->length      = length;
@@ -327,6 +393,8 @@ int RecognizerBase::acceptWaveform(const char *data, int length)
 		packet->arrivalTime = std::chrono::system_clock::now();
 		memcpy(packet->data, data, length);
 	
+		audioQueueLengthSamples += length;
+		
 #if 0	
 	
 		auto now = std::chrono::system_clock::now();
@@ -340,7 +408,6 @@ int RecognizerBase::acceptWaveform(const char *data, int length)
 #endif
 			
 		// push to queue and notify worker
-		std::unique_lock<std::mutex> audioPacketLock{audioPacketMutex};
 		audioPackets.push_back(std::move(packet));
 		audioPacketLock.unlock();
 		audioPacketNotify.notify_one();
@@ -355,7 +422,7 @@ int RecognizerBase::acceptWaveform(const char *data, int length)
 	
 	// access final results queue to compute return value
     utteranceMutex.lock();
-	if (utterances.size() > 0)
+	if ((utterances.size() > 0) || (announce_versions == true))
 	{
 		// at least one final utterance can be read
 		retVal = 1;
@@ -459,60 +526,70 @@ const char* RecognizerBase::getFinalResult(void)
     int64_t uStopTime = 0;
     int64_t uStopTimeMs = 0;
 	
-    utteranceMutex.lock();
-    
-	if (utterances.size() > 0)
+	if (announce_versions == true)
 	{
-		std::unique_ptr<RecognizedUtterance> fin = std::move(utterances.front());
-		utterances.pop_front();
-		res += fin->getTotalUtterance();
+		res += getVersionStringsResult();
+		announce_versions = false;
+	}	
+	else
+	{
+		utteranceMutex.lock();
 		
-		uStartTime   = fin->m_uStartTime;
-		uStartTimeMs = fin->m_uStartTimeMs;
-		uStopTime    = fin->m_uStopTime;
-		uStopTimeMs  = fin->m_uStopTimeMs;
-		
-		if (detailedResults == false)
+		if (utterances.size() > 0)
 		{
-			res += "\" }";
+			std::unique_ptr<RecognizedUtterance> fin = std::move(utterances.front());
+			utterances.pop_front();
+			res += fin->getTotalUtterance();
+			
+			uStartTime   = fin->m_uStartTime;
+			uStartTimeMs = fin->m_uStartTimeMs;
+			uStopTime    = fin->m_uStopTime;
+			uStopTimeMs  = fin->m_uStopTimeMs;
+			
+			UsageLogger::logFinalUtteranceTiming(m_instanceId, uStartTime, uStartTimeMs, uStopTime, uStopTimeMs);
+
+			if (detailedResults == false)
+			{
+				res += "\" }";
+			}
+			else
+			{
+				res += "\", \"start\" : \"";
+				res += std::to_string(uStartTime);
+				res += "\", \"startMs\" : \"";
+				res += std::to_string(uStartTimeMs);
+				res += "\", \"stop\" : \"";
+				res += std::to_string(uStopTime);
+				res += "\", \"stopMs\" : \"";
+				res += std::to_string(uStopTimeMs);
+				res += "\" ";
+				
+				// word-level results
+				res += ", \"result\": [ ";
+				for (unsigned int i = 0; i < fin->getNumberWords(); i++)
+				{
+					if (i > 0)
+					{
+						res += ", ";	
+					}
+					std::unique_ptr<RecognizedWord> word = fin->popWord(i);
+					res += "{ \"conf\": \""  + std::to_string(word->m_meanConfidence)   + "\", ";
+					res +=  " \"end\": \""   + std::to_string(word->m_relEnd.count())   + "\", ";
+					res +=  " \"spell\": \"" + std::to_string(word->m_correctSpelling)  + "\", ";
+					res +=  " \"start\": \"" + std::to_string(word->m_relStart.count()) + "\", ";
+					res +=  " \"word\": \""  + word->m_replacer                         + "\" } ";
+				}
+				res += "] }";
+			}
 		}
 		else
 		{
-			res += "\", \"start\" : \"";
-			res += std::to_string(uStartTime);
-			res += "\", \"startMs\" : \"";
-			res += std::to_string(uStartTimeMs);
-			res += "\", \"stop\" : \"";
-			res += std::to_string(uStopTime);
-			res += "\", \"stopMs\" : \"";
-			res += std::to_string(uStopTimeMs);
-			res += "\" ";
-			
-			// word-level results
-			res += ", \"result\": [ ";
-			for (unsigned int i = 0; i < fin->getNumberWords(); i++)
-			{
-				if (i > 0)
-				{
-					res += ", ";	
-				}
-				std::unique_ptr<RecognizedWord> word = fin->popWord(i);
-				res += "{ \"conf\": \""  + std::to_string(word->m_meanConfidence)   + "\", ";
-				res +=  " \"end\": \""   + std::to_string(word->m_relEnd.count())   + "\", ";
-				res +=  " \"spell\": \"" + std::to_string(word->m_correctSpelling)  + "\", ";
-				res +=  " \"start\": \"" + std::to_string(word->m_relStart.count()) + "\", ";
-				res +=  " \"word\": \""  + word->m_replacer                         + "\" } ";
-			}
-			res += "] }";
+			res += "\" }";
 		}
+			
+		utteranceMutex.unlock();
 	}
-	else
-	{
-		res += "\" }";
-	}
-		
-    utteranceMutex.unlock();
-    
+
 	std::cout << "Final result: " << res << std::endl;
 	
 	// FIXME shall log if text would not fit buffer!
@@ -523,9 +600,10 @@ const char* RecognizerBase::getFinalResult(void)
 }
 
 //////////////////////////////////////////////
-std::unique_ptr<RecognizedUtterance> RecognizerBase::getFinalResultData(void)
+std::unique_ptr<RecognizedUtterance> RecognizerBase::getFinalResultData(bool tryFlush)
 {
 	std::unique_ptr<RecognizedUtterance> res = std::make_unique<RecognizedUtterance>(0, 10, 0, 0, 0, 100, vad->getFrameTimeMs(), cpp);
+	bool wasEmpty = false;
 	
     utteranceMutex.lock();
     
@@ -534,8 +612,26 @@ std::unique_ptr<RecognizedUtterance> RecognizerBase::getFinalResultData(void)
 		res = std::move(utterances.front());
 		utterances.pop_front();
 	}
+	else
+	{
+		wasEmpty = true;
+	}
 	
     utteranceMutex.unlock();
+    
+    // must call w/o locks held
+    if ((wasEmpty == true) && (tryFlush == true))
+    {
+    	std::unique_ptr<VADFrameTiming> dummy1 = std::make_unique<VADFrameTiming>();
+    	dummy1->frameCounter = 0;
+    	dummy1->timeStampSeconds = 0;
+    	dummy1->timeStampMilliSeconds = 0;
+    	std::unique_ptr<VADFrameTiming> dummy2 = std::make_unique<VADFrameTiming>();
+    	dummy2->frameCounter = 0;
+    	dummy2->timeStampSeconds = 0;
+    	dummy2->timeStampMilliSeconds = 0;
+    	promoteToFinalResult(std::move(dummy1), std::move(dummy2));	
+    }
     
 	return res;
 }
